@@ -1,38 +1,63 @@
-# Ambilight Effect with Smart Bulb
+# WiZ Ambilight 💡🎬
 
-I tweaked my smart bulb to act like an Ambilight backdrop that changes color to match the scenes of the movie I'm watching, and it looks insanely good.
-What I Built
+**I turned a cheap WiZ smart bulb into an Ambilight-style backdrop.** While a movie plays, a Python script samples the colors at the edges of the video about 20 times a second and streams them to the bulb over the local network, so the wall behind the screen glows with the scene.
 
-A small Python script that:
+No hub, no cloud, no vendor app: just UDP packets on the LAN.
 
-    Watches whatever is playing on my screen
+---
 
-    Picks the dominant color from the frame
+## How it works
 
-    Pushes that color in real-time to my WiZ bulb over WiFi
+```
+ VLC window ──► hyprctl (find window) ──► grim (screenshot that region)
+                                                │ PNG bytes
+                                                ▼
+                       Pillow + NumPy: average the outer edge pixels
+                                                │
+                       temporal smoothing → saturation/brightness boost
+                                                │ RGB
+                                                ▼
+              UDP JSON to bulb:38899  {"method":"setPilot","params":{"r":…,"g":…,"b":…}}
+```
 
-## How the WiZ Protocol Actually Works
+1. **Find the video.** `hyprctl clients -j` lists the open windows in Hyprland, and the script picks the VLC window's position and size.
+2. **Capture it.** `grim` (a Wayland-native screenshot tool) grabs just that region as PNG bytes.
+3. **Pick a color.** The frame is downscaled to 80×45 and the script averages a 5-pixel border around it. Ambilight uses the edges rather than the whole frame, because the edges are what "spill" onto the wall.
+4. **Make it look good.** An exponential moving average (`α = 0.75`) smooths out flicker between frames. Then the color goes RGB → HSV, saturation is boosted ×1.4 and brightness ×1.1, and back to RGB, because raw averages tend to look washed out on a bulb.
+5. **Send it.** The color goes to the bulb as one UDP packet.
 
-I couldn't have made this if the community hadn't reverse-engineered how WiZ bulbs work. Here's what's amazing:
+## The WiZ protocol
 
-The WiZ bulb exposes a local control port on your LAN – port 38899 to be exact – and it uses plain JSON over simple UDP packets.
-
-This is the JSON you literally send if you want the bulb to be red:
+The community reverse-engineered WiZ bulbs, which made this possible. They listen on **UDP port 38899** on your LAN and accept plain JSON:
 
 ```json
 {"method": "setPilot", "params": {"r": 255, "g": 0, "b": 0}}
 ```
 
-## How My Script Works
+No authentication and no handshake: one packet sets the color. `find_bulb.py` uses the same protocol to discover bulbs, by broadcasting `getPilot` to `255.255.255.255:38899` and listing every bulb that replies.
 
-I'm on Arch btw, so I've made it work with it:
+## Setup
 
-    The script invokes grim, which is a Wayland-native screenshot utility that outputs PNG bytes
+**Requirements:** Linux on **Hyprland** (Wayland), **VLC**, `grim`, Python 3, and a WiZ color bulb on the same network.
 
-    These PNG bytes are decoded by Pillow (image processing library)
+```bash
+git clone https://github.com/faizanfirdousi/wiz-ambilight
+cd wiz-ambilight
+pip install numpy pillow opencv-python
 
-    NumPy converts them into pixel arrays
+# 1. Find your bulb's IP
+python3 find_bulb.py
 
-    The script does some work managing the saturation, brightness, and other parameters to output a single RGB value
+# 2. Set BULB_IP at the top of ambilight.py, then:
+python3 ambilight.py
+```
 
-    This RGB value is then packaged as JSON and sent to the bulb's IP on port 38899
+Start a movie in VLC and the bulb follows the scene. The script waits for a VLC window and picks it up automatically. Press `Ctrl+C` to stop.
+
+**Tuning** (in `ambilight.py`): `FPS` sets the sampling rate, the `alpha` in `smooth_color` sets responsiveness vs smoothness, and `sat_boost` / `val_boost` set how vivid the colors are.
+
+## Ideas
+
+- Support X11 and other Wayland compositors (e.g. using `xdotool` + `mss`)
+- Drive several bulbs, one per screen edge, for a real multi-zone Ambilight
+- Only send a packet when the color changes meaningfully, to cut network chatter
